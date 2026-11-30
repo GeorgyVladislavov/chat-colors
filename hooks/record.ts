@@ -171,11 +171,42 @@ export const askerOf = (runs: readonly ToolRun[], tool: string, input: unknown) 
   return sameTool.find(run => sameInput(input, run.input)) ?? sameTool[0] ?? free[0]
 }
 
+// Whether an answer ends on a question, tested as the app tests it (Claude
+// 7.37095, its `ene`) before it puts up a closing box of its own: a question
+// mark ending a word in one of the last two lines, or in the last line that is
+// not a list item, so "Which one?" above a list of choices asks too. A mark
+// inside a word or a link asks nothing.
+const ASKS = /\S[?؟]["'”’\xbb)*_]*(?:\s|$)|\s\?[\s"'”’\xbb)*_]*$|？|か。|か$/
+const LIST_ITEM = /^(?:[-*+]|\d+[.)])\s/
+const ENDS_ASKING = /[?？؟]/
+
+// The question an answer ends on, as plain words; nothing when it ends on none.
+export const questionIn = (text: string) => {
+  const lines = text
+    .slice(-1500)
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+  const plain = lines.findLast(line => !LIST_ITEM.test(line))
+  const line = [lines.at(-1), lines.at(-2), plain].find(one => one !== undefined && ASKS.test(one))
+  if (line === undefined) return undefined
+  const words = line
+    .replace(/^(?:[-*+>#]+|\d+[.)])\s+/, '')
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[*_`]/g, '')
+    .trim()
+  const sentence = words.split(/(?<=[.!?…？؟])\s+/).findLast(one => ENDS_ASKING.test(one)) ?? words
+
+  return sentence.length > SUMMARY_CHARS ? `${sentence.slice(0, SUMMARY_CHARS - 1).trimEnd()}…` : sentence
+}
+
 // How a turn ends, told once at turn.complete: red only on an error Claude
 // gave, waiting on the closing box's question or on one still unanswered from
 // before, still working on what it left running (the engine wakes the chat as
 // each piece ends), done otherwise. A closing box with no question says itself
-// that nothing is pending, so it ends an unanswered question too.
+// that nothing is pending, so it ends an unanswered question too. With no
+// closing box an answer that ends on a question waits: in such a chat the app
+// may put up its own box, which register.tsx reads later (appfiles.ts).
 export const turnEnd = (
   closing: Closing,
   reason: string,
@@ -188,6 +219,8 @@ export const turnEnd = (
   if (reason === 'aborted') return { status: 'done', summary: 'Остановлен' }
   if (reason === 'refusal') return { status: 'done', summary: 'Claude отказался отвечать' }
   if (closing.question) return { status: 'waiting', summary, question: closing.question, answers: closing.answers }
+  const asked = closing.summary === undefined ? questionIn(text) : undefined
+  if (asked) return { status: 'waiting', summary, question: asked, answers: [] }
   if (unanswered && closing.summary === undefined) {
     return { status: 'waiting', summary, question: unanswered.question, answers: unanswered.answers }
   }

@@ -1,6 +1,7 @@
 import type { EngineInterface, Register, Timer } from 'claude-code'
 
-import { readFocus } from './appfiles'
+import { readAppTurn, readFocus } from './appfiles'
+import type { AppBox } from './appfiles'
 import { appAsks, readLog, stopWatching, watchLog } from './applog'
 import { SERVER, TASKS_SERVER, callJson, loadJournal, myFile, note, selfInfo, sessionId, statusDir } from './host'
 import type { Self } from './host'
@@ -16,6 +17,7 @@ import {
   isDialogTool,
   isOtherSender,
   planStep,
+  questionIn,
   toolWords,
   turnEnd,
 } from './record'
@@ -83,6 +85,17 @@ let isPhoneTurn = false
 // Who wrote for the next turn: one only others started leaves what the chat
 // asked the person asked.
 let nextTurnBy: 'nobody' | 'others' | 'person' = 'nobody'
+// A chat the app gives no closing box of its own (no wrap_up) gets one from
+// the app after an answer that ends on a question: the app asks its model
+// (up to 10 seconds) and writes the box to its file on the chat. Read for a
+// while after such a turn's end. `before`: the box this turn found, not its
+// own; unknown until the app's file is read. `isAskOnly`: a look at load, which
+// takes only a box that asks.
+const BOX_MS = 30000
+// How old a finished answer may be for its box to be taken at load.
+const MISSED_BOX_MS = 24 * 60 * 60 * 1000
+let boxWatch: { until: number; before?: string; isPhone: boolean; isAskOnly?: boolean } | undefined
+let boxBefore: string | undefined
 
 // Kept from the last answer when the server cannot be asked this time. A
 // refusal counts as an answer: since Claude Code 2.1.325 the app refuses a mod
@@ -292,27 +305,90 @@ const unmarkSleeping = async ($: EngineInterface, chat: Listed) => {
   if (!result.isError) note($, `снял кружок со спящего чата «${shorten(title)}»`)
 }
 
+// The title's mark again, as the record has it. A reload or a restart can come
+// between a status and its rename: 30.11.2026 a chat whose mod was reloaded at
+// the very end of its turn asked a question under 🔵. The first turn's mark
+// waits for the app to name the chat.
+const markAgain = async ($: EngineInterface) => {
+  const status = mine?.status
+  if (status === 'working' && (await $.session.turns()) <= 1) return
+  markTitle($, status)
+}
+
+// A box that asks, the mod has not taken: the answer ended under a version
+// that did not read the app's boxes, or a reload came between the answer and
+// its box (30.11.2026). Looked for a while, as after a turn: the box may still
+// be coming. Only on an answer of the last day.
+const lookForMissedBox = ($: EngineInterface) => {
+  if (mine?.status !== 'done' || Date.now() - mine.at > MISSED_BOX_MS) return
+  boxWatch = { until: Date.now() + BOX_MS, before: '', isPhone: false, isAskOnly: true }
+  void watchBox($).catch(() => undefined)
+}
+
 // After a reload or a restart, a finished chat picks up where it stood.
 const resume = async ($: EngineInterface, isReload: boolean) => {
   // It was at work, waited on background work, or held a dialog. A reload of
   // the mod leaves all of that running; a restart ends it, and then nothing
   // will write its end or wake the chat, unless a turn or a helper still runs.
   if (mine?.status === 'working' || (mine?.status === 'waiting' && isDialogAsk(mine.question))) {
-    if (isReload) return
+    if (isReload) return markAgain($)
     const agents = await $.agent.list().catch(() => [])
     const isAlive = agents.some(one => ['pending', 'running', 'waiting'].includes(one.status))
-    if (isAlive || (await selfInfo($, Date.now()))?.isRunning) return
+    if (isAlive || (await selfInfo($, Date.now()))?.isRunning) return markAgain($)
     note($, 'запущен заново: прежний ход оборвался')
     setStatus($, 'done', { background: undefined, question: undefined, answers: undefined, ...NOT_DOING })
     return
   }
+  if (mine?.status === 'waiting' || mine?.status === 'error') return markAgain($)
   if (mine?.status !== 'done') return
+  lookForMissedBox($)
   if (mine.unseen) {
+    await markAgain($)
     if ((await $.session.surfaces()).length > 0) seen($)
     return
   }
   const until = mine.seenAt !== undefined ? mine.seenAt + SEEN_MS : mine.at + RECENT_MS
+  if (until > Date.now()) await markAgain($)
   unmarkAfter($, until - Date.now())
+}
+
+// What the app's closing box says takes the place of what the text said: its
+// question and buttons, or that nothing waits on the person.
+const takeBox = ($: EngineInterface, box: AppBox, isPhone: boolean) => {
+  const told = closingOf(box)
+  const summary = told.summary ?? mine?.summary
+  note($, `плашка приложения${told.question ? `: ${told.question}` : ' без вопроса'}`)
+  if (told.question) {
+    setStatus($, 'waiting', { summary, question: told.question, answers: told.answers })
+  } else if (mine?.status === 'waiting' && box.blocked !== true) {
+    setStatus($, 'done', { summary, question: undefined, answers: undefined }, isPhone)
+  } else {
+    patch($, { summary })
+  }
+}
+
+// One look at the app's file for its closing box on this turn's answer.
+const watchBox = async ($: EngineInterface) => {
+  const watch = boxWatch
+  if (!watch) return
+  if (Date.now() > watch.until) {
+    boxWatch = undefined
+    return
+  }
+  const me = (await selfInfo($, Date.now()))?.sessionId
+  const turn = me ? await readAppTurn($, me) : undefined
+  if (boxWatch !== watch || !turn) return
+  const at = typeof turn.box?.afterUuid === 'string' ? turn.box.afterUuid : undefined
+  // Not known from the turn's start: the box there now is the one from before,
+  // the app's own taking a few seconds at least.
+  if (watch.before === undefined) {
+    watch.before = at ?? ''
+    return
+  }
+  if (!turn.box || at === undefined || at !== turn.lastAnswer || at === watch.before) return
+  boxWatch = undefined
+  if (watch.isAskOnly && !closingOf(turn.box).question) return
+  takeBox($, turn.box, watch.isPhone)
 }
 
 // The turn's end, told once at turn.complete.
@@ -327,6 +403,11 @@ const endTurn = ($: EngineInterface, reason: string, text: string) => {
     { background: undefined, unanswered: undefined, ...fields, ...NOT_DOING, step: planStep(plan) },
     isPhone,
   )
+  // No closing box of the chat's own: the app may put up one.
+  if (reason === 'answer' && closing.summary === undefined) {
+    boxWatch = { until: Date.now() + BOX_MS, before: boxBefore, isPhone }
+    void watchBox($).catch(() => undefined)
+  }
   closing = {}
   leftRunning = []
   nextTurnBy = 'nobody'
@@ -394,6 +475,7 @@ const refresh = async ($: EngineInterface) => {
     // unheard has to go quiet for the others to see it ended.
     const isOpen = mine?.status === 'working' && (mine.background !== undefined || mine.doing !== undefined)
     if (isOpen && now - (mine?.activityAt ?? 0) >= ALIVE_MS) patch($, {})
+    if (boxWatch) await watchBox($).catch(() => undefined)
     // Just after the computer slept, nobody has had a tick to show they live.
     const isAwake = lastTickAt === 0 || now - lastTickAt < 3 * POLL_MS
     lastTickAt = now
@@ -480,6 +562,8 @@ export const register: Register = on => {
       if (kind === 'bridge') isPhoneTurn = true
       if (!isOtherSender(kind, e.text)) {
         nextTurnBy = 'person'
+        // The person answered: a box still to come asks what is answered.
+        boxWatch = undefined
         if (mine?.unanswered) patch($, { unanswered: undefined })
         // Answered while the turn still runs: what its closing box asked is over.
         closing = { ...closing, question: undefined, answers: undefined }
@@ -506,6 +590,15 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       closing = {}
       leftRunning = []
+      // The app's box on the answer before is not this turn's.
+      boxWatch = undefined
+      boxBefore = undefined
+      void (async () => {
+        const me = (await selfInfo($, Date.now()))?.sessionId
+        const turn = me ? await readAppTurn($, me) : undefined
+        const at = turn?.box?.afterUuid
+        if (turn) boxBefore = typeof at === 'string' ? at : ''
+      })().catch(() => undefined)
       // A permission or a plan to approve is over with its dialog: only a
       // question put in words stays unanswered.
       const unanswered =
@@ -540,7 +633,8 @@ export const register: Register = on => {
     const done = await next(e)
     if (e.agentId !== undefined) return done
     const inBackground = leftRunning.length > 0 ? `, в фоне: ${leftRunning.map(task => task.type).join(', ')}` : ''
-    note($, `конец хода: ${e.reason}${closing.question ? ', с вопросом' : ''}${inBackground}`)
+    const asks = closing.question ? ', с вопросом' : closing.summary === undefined && questionIn(done.text ?? '') ? ', вопрос в тексте' : ''
+    note($, `конец хода: ${e.reason}${asks}${inBackground}`)
     endTurn($, e.reason, done.text ?? '')
 
     return done

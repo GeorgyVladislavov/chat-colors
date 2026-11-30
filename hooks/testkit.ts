@@ -32,6 +32,8 @@ export type Setup = {
   // Files and folders beyond the record; undefined for none.
   readFile?: (path: string) => string | undefined
   listDir?: (path: string) => unknown[] | undefined
+  // The periods of $.clock.every end only when the test calls `tick`.
+  isClockHeld?: boolean
 }
 
 // A session with every call on $ answered: what it wrote is read back from the
@@ -80,7 +82,16 @@ export const startSession = async ($: Engine, on: On, setup: Setup) => {
   })
   on('store.get', () => ({ value: undefined }))
   on('store.set', () => ({ value: undefined }))
-  on('clock.every', () => ({ value: undefined }))
+  const periods: (() => void)[] = []
+  on('clock.every', () =>
+    setup.isClockHeld
+      ? new Promise<{ value: undefined }>(resolve => periods.push(() => resolve({ value: undefined })))
+      : { value: undefined },
+  )
+  // Ends each period asked so far: every timer of $.clock.every fires once.
+  const tick = () => {
+    for (const end of periods.splice(0)) end()
+  }
   on('clock.after', (_, e) => {
     timers.push(e.ms)
 
@@ -103,7 +114,7 @@ export const startSession = async ($: Engine, on: On, setup: Setup) => {
   on('classic.PermissionRequest', () => ({}))
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  return { records, timers, titles, renames }
+  return { records, timers, titles, renames, tick }
 }
 
 // The record's writes, the renames and the reading of files go one after

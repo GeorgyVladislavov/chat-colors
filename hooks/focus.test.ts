@@ -163,7 +163,8 @@ test('of two records for one chat the one written last counts, so a fresh end ke
 
   await settle($)
 
-  expect(renames).toEqual([])
+  // This chat itself, still at work, takes its blue mark at load.
+  expect(renames.filter(one => one.id !== 'self')).toEqual([])
 })
 
 // The same rules, on the rows the band and the pane draw.

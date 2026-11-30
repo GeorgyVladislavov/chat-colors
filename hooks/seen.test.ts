@@ -46,7 +46,8 @@ test('a chat that ends on screen counts as seen at once', async ($, on) => {
 })
 
 test('after a restart a finished chat nobody opened keeps its mark', async ($, on) => {
-  const { timers, titles } = await session($, on, { status: 'done', at: 1, unseen: true }, [])
+  const held = { status: 'done', at: 1, unseen: true }
+  const { timers, titles } = await startSession($, on, { held, screens: [], title: '🟢 Отчёт' })
 
   await settle($)
 
